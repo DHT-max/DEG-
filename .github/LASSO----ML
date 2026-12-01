@@ -1,0 +1,283 @@
+############################################################
+## Lasso 逻辑回归筛选差异基因候选标志物（GSE121248）
+## ----------------------------------------------------------
+## 输入文件（位于 WORK_DIR）：
+##   exp.txt        差异基因表达矩阵：行 = 基因，列 = 样本（已完成预处理）
+##   GSE121248.rda  含 rt3：样本分组表（列 group：Normal / Tumor）
+## 流程：
+##   7:3 分层随机划分训练/测试集 -> 训练集内 10 折交叉验证选 lambda
+##   （lambda.1se）-> 非零系数基因 = 候选标志物 -> 测试集 ROC + AUC
+## 输出（Lasso_result/ 目录）：
+##   Lasso_CV_lambda.pdf     交叉验证曲线（lambda 选择依据）
+##   Lasso_coef_path.pdf     系数收缩路径图（红色虚线 = 选定 lambda）
+##   ROC_test.pdf / .png     测试集 ROC 曲线 + AUC（95% CI）
+##   Lasso_biomarkers.txt    最终标志物列表：基因、系数、重要性(|系数|)
+##   Model_summary.txt       模型参数与训练/测试 AUC 汇总
+##   TrainTest_split.txt     训练/测试集样本划分明细
+## ----------------------------------------------------------
+## 运行方式：RStudio 中 source()，或 Rscript Lasso_biomarker_screening.R
+############################################################
+
+rm(list = ls())
+
+#==================== 0. 参数配置 ====================
+WORK_DIR    <- "D:/liver fibrosis"   # 工作目录（数据所在位置）
+EXP_FILE    <- "exp.txt"             # 差异基因表达矩阵
+RDA_FILE    <- "GSE121248.rda"       # 含分组信息 rt3 的 rda 文件
+SEED        <- 124                   # 随机种子（7:3 划分 + 10 折 CV，保证可复现）
+TRAIN_RATIO <- 0.7                   # 训练集比例（7:3）
+NFOLDS      <- 10                    # 训练集内交叉验证折数
+LAMBDA_TYPE <- "lambda.1se"          # lambda 标准："lambda.1se"（更精简稳定，推荐）/ "lambda.min"
+CV_MEASURE  <- "deviance"            # CV 内部选择标准：deviance（二项偏差，glmnet 默认/标准做法）
+NEG_LABEL   <- "Normal"              # 对照组（y = 0）
+POS_LABEL   <- "Tumor"               # 疾病组（y = 1，阳性事件）
+
+OUT_DIR <- file.path(WORK_DIR, "Lasso_result")
+
+#==================== 1. 环境准备 ====================
+for (pkg in c("glmnet", "pROC", "ggplot2")) {
+  if (!requireNamespace(pkg, quietly = TRUE))
+    stop(paste0("缺少 R 包 ", pkg, "，请先 install.packages('", pkg, "')"))
+}
+library(glmnet)
+library(pROC)
+library(ggplot2)
+
+setwd(WORK_DIR)
+dir.create(OUT_DIR, showWarnings = FALSE, recursive = TRUE)
+set.seed(SEED)
+
+#==================== 2. 数据读取 ====================
+if (!file.exists(file.path(WORK_DIR, EXP_FILE)))
+  stop(paste0("未找到表达矩阵文件：", EXP_FILE))
+if (!file.exists(file.path(WORK_DIR, RDA_FILE)))
+  stop(paste0("未找到分组数据文件：", RDA_FILE))
+
+## 2.1 差异基因表达矩阵（行 = 基因，列 = 样本）----
+exp <- read.table(file.path(WORK_DIR, EXP_FILE), sep = "\t",
+                  header = TRUE, row.names = 1, check.names = FALSE)
+
+## 2.2 分组表 rt3（单独环境加载，避免覆盖当前变量）----
+rda_env <- new.env()
+load(file.path(WORK_DIR, RDA_FILE), envir = rda_env)
+if (!exists("rt3", envir = rda_env, inherits = FALSE))
+  stop("rda 文件中未找到分组表 rt3，请检查分组对象名称")
+rt3 <- rda_env$rt3
+
+#==================== 3. 数据校验（防御性关键步骤） ====================
+## 3.1 表达矩阵数值化（防止读入因子/字符）----
+gene_mat <- as.matrix(exp)
+if (!is.numeric(gene_mat)) {
+  gene_mat <- apply(gene_mat, 2, function(colm) as.numeric(as.character(colm)))
+  rownames(gene_mat) <- rownames(exp)
+}
+if (anyNA(gene_mat))
+  stop("表达矩阵中存在缺失值（NA），请先处理后再运行本流程")
+
+## 3.2 去除零方差 / 重复基因（无法进入 Lasso 模型）----
+sd_gene <- apply(gene_mat, 1, sd)
+drop_gene <- unique(c(names(sd_gene)[is.na(sd_gene) | sd_gene == 0],
+                      rownames(gene_mat)[duplicated(rownames(gene_mat))]))
+if (length(drop_gene) > 0) {
+  message("剔除零方差/重复基因：", paste(drop_gene, collapse = ", "))
+  gene_mat <- gene_mat[setdiff(rownames(gene_mat), drop_gene), , drop = FALSE]
+}
+if (nrow(gene_mat) < 2) stop("可用基因数不足，无法建模")
+
+## 3.3 样本对齐（表达矩阵列 <-> rt3 行）----
+common <- intersect(colnames(gene_mat), rownames(rt3))
+if (length(common) < ncol(gene_mat))
+  warning("有 ", ncol(gene_mat) - length(common), " 个样本在分组表中缺失，已剔除")
+if (length(common) < 20) stop("两类可用样本总数过少（<20），无法完成 7:3 划分与建模")
+gene_mat <- gene_mat[, common, drop = FALSE]
+grp <- as.character(rt3[common, "group"])
+if (anyNA(grp)) stop("部分样本分组为 NA，请检查 rt3$group")
+
+## 3.4 构造二分类因变量（水平顺序：对照在前、疾病在后）----
+bad_lab <- setdiff(unique(grp), c(NEG_LABEL, POS_LABEL))
+if (length(bad_lab) > 0)
+  stop("分组出现预期外的标签：", paste(bad_lab, collapse = ", "),
+       "（预期：", NEG_LABEL, "/", POS_LABEL, "）")
+y <- factor(grp, levels = c(NEG_LABEL, POS_LABEL))
+cat("== 数据概况 ==\n")
+cat("样本总数：", length(y), "（", NEG_LABEL, sum(y == NEG_LABEL), "/",
+    POS_LABEL, sum(y == POS_LABEL), "）；候选基因数：", nrow(gene_mat), "\n\n")
+
+#==================== 4. 7:3 分层随机划分 ====================
+## 按组分层抽取 70%：保证训练/测试集类别比例与整体一致
+idx_neg <- which(y == NEG_LABEL)
+idx_pos <- which(y == POS_LABEL)
+train_id <- sort(c(sample(idx_neg, round(TRAIN_RATIO * length(idx_neg))),
+                   sample(idx_pos, round(TRAIN_RATIO * length(idx_pos)))))
+test_id  <- setdiff(seq_along(y), train_id)
+if (length(unique(y[train_id])) < 2 || length(unique(y[test_id])) < 2)
+  stop("训练集或测试集中只有单一类别，请检查分组或调整随机种子")
+
+## glmnet 输入：行 = 样本，列 = 基因
+X <- t(gene_mat)
+x_train <- X[train_id, , drop = FALSE]
+x_test  <- X[test_id,  , drop = FALSE]
+y_train <- y[train_id]
+y_test  <- y[test_id]
+cat("== 7:3 划分 ==\n")
+cat("训练集：", length(y_train), "（", NEG_LABEL, sum(y_train == NEG_LABEL),
+    "/", POS_LABEL, sum(y_train == POS_LABEL), "）\n")
+cat("测试集：", length(y_test),  "（", NEG_LABEL, sum(y_test == NEG_LABEL),
+    "/", POS_LABEL, sum(y_test == POS_LABEL), "）\n\n")
+
+#==================== 5. Lasso 逻辑回归 + 训练集 10 折 CV ====================
+set.seed(SEED)  # 固定交叉验证折分配，保证可复现
+## 说明：本数据训练集 75 例，10 折时每折不足 10 例，glmnet 不允许
+## type.measure="auc"（会自动改回 deviance 并告警），故显式用 deviance
+cv_fit <- cv.glmnet(x_train, y_train,
+                    family   = "binomial",     # 二分类（逻辑回归）
+                    alpha    = 1,              # alpha = 1 即 Lasso（L1 惩罚）
+                    nfolds   = NFOLDS,         # 10 折交叉验证
+                    type.measure = CV_MEASURE) # CV 误差度量（二项偏差）
+
+lambda_sel <- switch(LAMBDA_TYPE,
+                     "lambda.1se" = cv_fit$lambda.1se,
+                     "lambda.min" = cv_fit$lambda.min,
+                     stop("LAMBDA_TYPE 仅支持 lambda.1se 或 lambda.min"))
+cat("== Lasso 交叉验证 ==\n")
+cat("lambda.1se =", sprintf("%.6f", cv_fit$lambda.1se),
+    "  lambda.min =", sprintf("%.6f", cv_fit$lambda.min), "\n")
+cat("本流程采用：", LAMBDA_TYPE, "=", sprintf("%.6f", lambda_sel), "\n\n")
+
+#==================== 6. 提取非零系数基因（候选标志物） ====================
+get_nz <- function(lam) {  # 在指定 lambda 下提取非零系数
+  cf <- as.matrix(coef(cv_fit, s = lam))
+  data.frame(Gene = rownames(cf), Coefficient = as.numeric(cf[, 1]))
+}
+cf_all <- get_nz(lambda_sel)
+marker <- cf_all[cf_all$Gene != "(Intercept)" & cf_all$Coefficient != 0, , drop = FALSE]
+cf_min <- get_nz(cv_fit$lambda.min)
+n_min  <- sum(cf_min$Gene != "(Intercept)" & cf_min$Coefficient != 0)
+
+if (nrow(marker) == 0)
+  stop("在 ", LAMBDA_TYPE, " 下未筛选到任何非零系数基因；",
+       "可将 LAMBDA_TYPE 改为 'lambda.min' 后重跑（lambda.min 下当前为 ",
+       n_min, " 个基因）")
+
+marker$Importance <- abs(marker$Coefficient)           # 重要性 = |系数|
+marker <- marker[order(marker$Importance, decreasing = TRUE), , drop = FALSE]
+marker$Rank <- seq_len(nrow(marker))
+marker <- marker[, c("Rank", "Gene", "Coefficient", "Importance")]
+cf_1se <- get_nz(cv_fit$lambda.1se)
+n_1se  <- sum(cf_1se$Gene != "(Intercept)" & cf_1se$Coefficient != 0)
+
+## 风险评分公式（P(Tumor) 的线性预测项）
+risk_terms <- sprintf("%s%.6f*%s",
+                      ifelse(marker$Coefficient >= 0, "+", ""),
+                      marker$Coefficient, marker$Gene)
+risk_formula <- paste0("RiskScore = ", paste(risk_terms, collapse = " "))
+
+#==================== 7. 模型评估：训练/测试 AUC + 测试集 ROC ====================
+pred_train <- as.vector(predict(cv_fit, newx = x_train, s = lambda_sel, type = "response"))
+pred_test  <- as.vector(predict(cv_fit, newx = x_test,  s = lambda_sel, type = "response"))
+
+roc_train <- roc(y_train, pred_train, levels = levels(y), direction = "<", quiet = TRUE)
+roc_test  <- roc(y_test,  pred_test,  levels = levels(y), direction = "<", quiet = TRUE)
+
+## AUC 95% CI（优先 DeLong，失败则自动改用 bootstrap）
+ci_auc <- function(roc_obj) {
+  out <- tryCatch(as.numeric(ci.auc(roc_obj)),
+                  error = function(e) as.numeric(ci.auc(roc_obj, method = "bootstrap")))
+  out
+}
+ci_train <- ci_auc(roc_train)
+ci_test  <- ci_auc(roc_test)
+
+cat("== 模型性能 ==\n")
+cat("训练集 AUC =", sprintf("%.3f", as.numeric(auc(roc_train))),
+    "（95% CI ", sprintf("%.3f-%.3f", ci_train[1], ci_train[3]), "）\n")
+cat("测试集 AUC =", sprintf("%.3f", as.numeric(auc(roc_test))),
+    "（95% CI ", sprintf("%.3f-%.3f", ci_test[1], ci_test[3]), "）\n")
+cat("入选标志物基因数：", nrow(marker), "\n\n")
+
+## ---- 测试集 ROC 曲线（ggplot2）----
+roc_data <- data.frame(FPR = 1 - roc_test$specificities,
+                       TPR = roc_test$sensitivities)
+auc_txt <- sprintf("AUC = %.3f (95%% CI %.3f - %.3f)",
+                   as.numeric(auc(roc_test)), ci_test[1], ci_test[3])
+p_roc <- ggplot(roc_data, aes(x = FPR, y = TPR)) +
+  geom_line(color = "#C0392B", linewidth = 1.2) +
+  geom_abline(intercept = 0, slope = 1, linetype = "dashed", color = "grey55") +
+  annotate("text", x = 0.95, y = 0.05, hjust = 1, size = 4.8, fontface = "bold",
+           color = "#C0392B", label = auc_txt) +
+  scale_x_continuous(limits = c(0, 1), expand = c(0, 0)) +
+  scale_y_continuous(limits = c(0, 1), expand = c(0, 0)) +
+  coord_equal() +
+  labs(title = "ROC of Lasso model (Test set)",
+       subtitle = paste0(nrow(marker), " biomarkers, n = ", length(y_test)),
+       x = "1 - Specificity", y = "Sensitivity") +
+  theme_bw(base_size = 14) +
+  theme(plot.title = element_text(hjust = 0.5, face = "bold"),
+        plot.subtitle = element_text(hjust = 0.5))
+ggsave(file.path(OUT_DIR, "ROC_test.pdf"), p_roc, width = 5.5, height = 5.5)
+ggsave(file.path(OUT_DIR, "ROC_test.png"), p_roc, width = 5.5, height = 5.5, dpi = 300)
+
+#==================== 8. 图表与结果输出 ====================
+## 8.1 交叉验证曲线（lambda 选择依据）----
+pdf(file.path(OUT_DIR, "Lasso_CV_lambda.pdf"), width = 6, height = 6)
+plot(cv_fit, main = paste0("10-fold CV (", NFOLDS, " folds)  selected: ", LAMBDA_TYPE))
+abline(v = log(lambda_sel), lty = 3, col = "red")
+dev.off()
+
+## 8.2 系数收缩路径图 ----
+pdf(file.path(OUT_DIR, "Lasso_coef_path.pdf"), width = 6, height = 6)
+plot(cv_fit$glmnet.fit, xvar = "lambda",
+     main = "Lasso coefficient path")
+abline(v = log(lambda_sel), lty = 2, col = "red")
+dev.off()
+
+## 8.3 最终标志物列表：基因、系数、重要性 ----
+write.table(marker, file.path(OUT_DIR, "Lasso_biomarkers.txt"),
+            sep = "\t", row.names = FALSE, quote = FALSE)
+
+## 8.4 样本划分明细 ----
+split_tab <- data.frame(Sample = common,   # 与 y 同序的样本 ID（rt3 取列后行名丢失，用 common）
+                        Group  = as.character(y),
+                        Set    = ifelse(seq_along(y) %in% train_id, "Train", "Test"))
+write.table(split_tab, file.path(OUT_DIR, "TrainTest_split.txt"),
+            sep = "\t", row.names = FALSE, quote = FALSE)
+
+## 8.5 模型汇总 ----
+summary_lines <- c(
+  "================ Lasso 模型汇总 ================",
+  paste0("数据文件：", EXP_FILE, " + ", RDA_FILE),
+  paste0("样本总数：", length(y), "（", NEG_LABEL, " ", sum(y == NEG_LABEL),
+         " / ", POS_LABEL, " ", sum(y == POS_LABEL), "）"),
+  paste0("候选基因数：", nrow(gene_mat)),
+  paste0("随机种子：", SEED),
+  paste0("训练/测试比例：", TRAIN_RATIO, " : ", round(1 - TRAIN_RATIO, 2), "（分层抽样）"),
+  paste0("交叉验证：", NFOLDS, " 折，type.measure = ", CV_MEASURE),
+  paste0("lambda 标准：", LAMBDA_TYPE),
+  paste0("lambda.1se = ", sprintf("%.6f", cv_fit$lambda.1se),
+         "（非零基因 ", n_1se, " 个）"),
+  paste0("lambda.min = ", sprintf("%.6f", cv_fit$lambda.min),
+         "（非零基因 ", n_min, " 个）"),
+  paste0("训练集：n = ", length(y_train), "（", NEG_LABEL, " ", sum(y_train == NEG_LABEL),
+         " / ", POS_LABEL, " ", sum(y_train == POS_LABEL), "）"),
+  paste0("训练集 AUC = ", sprintf("%.3f", as.numeric(auc(roc_train))),
+         "（95% CI ", sprintf("%.3f-%.3f", ci_train[1], ci_train[3]), "）"),
+  paste0("测试集：n = ", length(y_test), "（", NEG_LABEL, " ", sum(y_test == NEG_LABEL),
+         " / ", POS_LABEL, " ", sum(y_test == POS_LABEL), "）"),
+  paste0("测试集 AUC = ", sprintf("%.3f", as.numeric(auc(roc_test))),
+         "（95% CI ", sprintf("%.3f-%.3f", ci_test[1], ci_test[3]), "）"),
+  paste0("入选标志物基因数：", nrow(marker)),
+  "--------------- 风险评分公式 ---------------",
+  risk_formula,
+  "--------------- 标志物列表（按重要性排序） ---------------",
+  paste0(marker$Rank, "\t", marker$Gene, "\t",
+         sprintf("%.6f", marker$Coefficient), "\t",
+         sprintf("%.6f", marker$Importance)),
+  "==============================================="
+)
+writeLines(summary_lines, file.path(OUT_DIR, "Model_summary.txt"))
+
+cat("== 最终标志物列表（按 |系数| 重要性排序） ==\n")
+print(marker, row.names = FALSE)
+cat("\n风险评分公式：\n", risk_formula, "\n\n")
+cat("所有结果已输出至：", OUT_DIR, "\n")
+cat("完成！\n")
